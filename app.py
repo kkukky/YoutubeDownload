@@ -1,0 +1,338 @@
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import yt_dlp
+
+BG = "#0f1420"
+PANEL = "#182032"
+LINE = "#2a3550"
+TEXT = "#eef1f8"
+SUB = "#93a0bd"
+ACCENT = "#ff5a4d"
+ACCENT_INK = "#2a0905"
+OK = "#3ecf8e"
+FONT = ("Malgun Gothic", 10)
+
+BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+FFMPEG_DIR = BASE if os.path.exists(os.path.join(BASE, "ffmpeg.exe")) else None
+
+QUALITY = {
+    "mp4": ["1080p (고화질)", "720p (보통)", "480p (용량 절약)"],
+    "mp3": ["192kbps (표준)", "128kbps (용량 절약)"],
+}
+
+
+class QuietLogger:
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+def fmt_duration(sec):
+    sec = int(sec or 0)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.fmt = tk.StringVar(value="mp4")
+        self.url = tk.StringVar()
+        self.folder = tk.StringVar(
+            value=os.path.join(os.path.expanduser("~"), "Downloads", "YoutubeDownload")
+        )
+        self.quality = tk.StringVar()
+        self.busy = False
+        self.title = ""
+
+        root.title("유튜브 다운로더")
+        root.configure(bg=BG)
+        root.geometry("560x720")
+        root.minsize(520, 680)
+
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(
+            "Red.Horizontal.TProgressbar",
+            troughcolor=PANEL,
+            background=ACCENT,
+            bordercolor=LINE,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=PANEL,
+            background=PANEL,
+            foreground=TEXT,
+            arrowcolor=TEXT,
+        )
+
+        pad = {"padx": 22}
+        tk.Label(root, text="유튜브 다운로더", bg=BG, fg=TEXT, font=("Malgun Gothic", 18, "bold")).pack(
+            anchor="w", pady=(20, 0), **pad
+        )
+        tk.Label(
+            root,
+            text="주소를 붙여넣고 영상 또는 음성으로 저장하세요.",
+            bg=BG,
+            fg=SUB,
+            font=FONT,
+        ).pack(anchor="w", pady=(2, 14), **pad)
+
+        tk.Label(root, text="유튜브 주소", bg=BG, fg=SUB, font=FONT).pack(anchor="w", **pad)
+        row = tk.Frame(root, bg=BG)
+        row.pack(fill="x", pady=(4, 0), **pad)
+        self.entry = tk.Entry(
+            row,
+            textvariable=self.url,
+            bg=PANEL,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            font=FONT,
+            highlightthickness=1,
+            highlightbackground=LINE,
+            highlightcolor=ACCENT,
+        )
+        self.entry.pack(side="left", fill="x", expand=True, ipady=8)
+        self.btn(row, "붙여넣기", self.paste, PANEL, TEXT).pack(side="left", padx=(8, 0))
+
+        self.err = tk.Label(root, text="", bg=BG, fg="#ff8f86", font=FONT, anchor="w", justify="left", wraplength=500)
+        self.err.pack(fill="x", pady=(4, 8), **pad)
+
+        self.check_btn = self.btn(root, "영상 정보 확인", self.check, ACCENT, ACCENT_INK, bold=True)
+        self.check_btn.pack(fill="x", ipady=6, **pad)
+
+        self.info = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+        self.vt = tk.Label(self.info, text="", bg=PANEL, fg=TEXT, font=("Malgun Gothic", 11, "bold"),
+                           wraplength=490, justify="left", anchor="w")
+        self.vt.pack(fill="x", padx=14, pady=(12, 2))
+        self.vc = tk.Label(self.info, text="", bg=PANEL, fg=SUB, font=FONT, anchor="w")
+        self.vc.pack(fill="x", padx=14, pady=(0, 12))
+
+        self.opts = tk.Frame(root, bg=BG)
+        seg = tk.Frame(self.opts, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+        seg.pack(fill="x")
+        self.b_mp4 = self.btn(seg, "영상 MP4", lambda: self.set_fmt("mp4"), ACCENT, ACCENT_INK, bold=True)
+        self.b_mp3 = self.btn(seg, "음성 MP3", lambda: self.set_fmt("mp3"), PANEL, SUB)
+        self.b_mp4.pack(side="left", fill="x", expand=True, padx=3, pady=3, ipady=4)
+        self.b_mp3.pack(side="left", fill="x", expand=True, padx=3, pady=3, ipady=4)
+
+        tk.Label(self.opts, text="화질 / 음질", bg=BG, fg=SUB, font=FONT).pack(anchor="w", pady=(12, 4))
+        self.combo = ttk.Combobox(self.opts, textvariable=self.quality, state="readonly", font=FONT)
+        self.combo.pack(fill="x", ipady=4)
+
+        tk.Label(self.opts, text="저장 폴더", bg=BG, fg=SUB, font=FONT).pack(anchor="w", pady=(12, 4))
+        frow = tk.Frame(self.opts, bg=BG)
+        frow.pack(fill="x")
+        tk.Entry(frow, textvariable=self.folder, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat",
+                 font=FONT, highlightthickness=1, highlightbackground=LINE).pack(
+            side="left", fill="x", expand=True, ipady=6)
+        self.btn(frow, "변경", self.pick_folder, PANEL, TEXT).pack(side="left", padx=(8, 0))
+        self.btn(frow, "폴더 열기", self.open_folder, PANEL, TEXT).pack(side="left", padx=(8, 0))
+
+        self.dl_btn = self.btn(self.opts, "다운로드", self.download, ACCENT, ACCENT_INK, bold=True)
+        self.dl_btn.pack(fill="x", ipady=8, pady=(16, 0))
+
+        self.prog = ttk.Progressbar(self.opts, style="Red.Horizontal.TProgressbar", maximum=100)
+        self.stat = tk.Frame(self.opts, bg=BG)
+        self.st = tk.Label(self.stat, text="", bg=BG, fg=SUB, font=FONT)
+        self.st.pack(side="left")
+        self.pc = tk.Label(self.stat, text="", bg=BG, fg=SUB, font=FONT)
+        self.pc.pack(side="right")
+
+        self.hist_label = tk.Label(root, text="저장 기록", bg=BG, fg=SUB, font=FONT)
+        self.hist = tk.Listbox(root, bg=PANEL, fg=TEXT, relief="flat", font=FONT, height=5,
+                               highlightthickness=1, highlightbackground=LINE, selectbackground=LINE)
+        self.hist_label.pack_forget()
+
+        self.set_fmt("mp4")
+        self.root.after(100, self.poll)
+
+    # ---------- widgets ----------
+    def btn(self, parent, text, cmd, bg, fg, bold=False):
+        return tk.Button(
+            parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+            relief="flat", bd=0, cursor="hand2",
+            font=("Malgun Gothic", 10, "bold") if bold else FONT, padx=14,
+        )
+
+    def set_fmt(self, f):
+        self.fmt.set(f)
+        self.b_mp4.configure(bg=ACCENT if f == "mp4" else PANEL, fg=ACCENT_INK if f == "mp4" else SUB,
+                             activebackground=ACCENT if f == "mp4" else PANEL)
+        self.b_mp3.configure(bg=ACCENT if f == "mp3" else PANEL, fg=ACCENT_INK if f == "mp3" else SUB,
+                             activebackground=ACCENT if f == "mp3" else PANEL)
+        self.combo["values"] = QUALITY[f]
+        self.quality.set(QUALITY[f][0])
+
+    def paste(self):
+        try:
+            self.url.set(self.root.clipboard_get().strip())
+            self.err.config(text="")
+        except tk.TclError:
+            self.err.config(text="클립보드에 붙여넣을 내용이 없습니다.")
+
+    def pick_folder(self):
+        d = filedialog.askdirectory(initialdir=self.folder.get() if os.path.isdir(self.folder.get()) else None)
+        if d:
+            self.folder.set(d)
+
+    def open_folder(self):
+        d = self.folder.get()
+        os.makedirs(d, exist_ok=True)
+        try:
+            os.startfile(d)
+        except AttributeError:
+            messagebox.showinfo("저장 폴더", d)
+
+    # ---------- actions ----------
+    def check(self):
+        u = self.url.get().strip()
+        if not u:
+            self.err.config(text="유튜브 주소를 넣어 주세요.")
+            return
+        if self.busy:
+            return
+        self.err.config(text="")
+        self.busy = True
+        self.check_btn.configure(text="확인 중...", state="disabled")
+        threading.Thread(target=self._info_worker, args=(u,), daemon=True).start()
+
+    def _base_opts(self):
+        o = {"quiet": True, "no_warnings": True, "noplaylist": True, "logger": QuietLogger()}
+        if FFMPEG_DIR:
+            o["ffmpeg_location"] = FFMPEG_DIR
+        return o
+
+    def _info_worker(self, u):
+        try:
+            with yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+                info = ydl.extract_info(u, download=False)
+            self.q.put(("info", info))
+        except Exception as e:  # noqa: BLE001
+            self.q.put(("error", self._msg(e)))
+
+    def download(self):
+        if self.busy:
+            return
+        u = self.url.get().strip()
+        folder = self.folder.get().strip()
+        if not u or not folder:
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            self.err.config(text="저장 폴더를 만들 수 없습니다. 다른 폴더를 선택해 주세요.")
+            return
+        self.busy = True
+        self.dl_btn.configure(text="다운로드 중...", state="disabled")
+        self.prog.pack(fill="x", pady=(14, 0))
+        self.stat.pack(fill="x", pady=(6, 0))
+        self.prog["value"] = 0
+        self.st.config(text="서버에서 가져오는 중", fg=SUB)
+        self.pc.config(text="0%")
+        threading.Thread(target=self._dl_worker, args=(u, folder, self.fmt.get(), self.quality.get()),
+                         daemon=True).start()
+
+    def _dl_worker(self, u, folder, fmt, quality):
+        def hook(d):
+            if d["status"] == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                if total:
+                    self.q.put(("progress", d["downloaded_bytes"] / total * 100))
+            elif d["status"] == "finished":
+                self.q.put(("convert", None))
+
+        o = self._base_opts()
+        o["outtmpl"] = os.path.join(folder, "%(title)s.%(ext)s")
+        o["progress_hooks"] = [hook]
+        if fmt == "mp4":
+            h = int(quality.split("p")[0])
+            o["format"] = (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+                           f"b[height<={h}]/b")
+            o["merge_output_format"] = "mp4"
+        else:
+            kbps = quality.split("kbps")[0]
+            o["format"] = "bestaudio/best"
+            o["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                                    "preferredquality": kbps}]
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                info = ydl.extract_info(u, download=True)
+            label = f"{info.get('title', '')} · {fmt.upper()} {quality.split(' ')[0]}"
+            self.q.put(("done", label))
+        except Exception as e:  # noqa: BLE001
+            self.q.put(("error", self._msg(e)))
+
+    @staticmethod
+    def _msg(e):
+        text = str(e).replace("ERROR: ", "").strip().splitlines()
+        text = text[0] if text else "알 수 없는 오류"
+        return "처리하지 못했습니다. " + text[:160]
+
+    # ---------- UI updates from worker threads ----------
+    def poll(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                getattr(self, "_on_" + kind)(val)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll)
+
+    def _on_info(self, info):
+        self.busy = False
+        self.check_btn.configure(text="영상 정보 확인", state="normal")
+        self.title = info.get("title", "")
+        self.vt.config(text=self.title)
+        self.vc.config(text=f"{info.get('uploader', '')} · {fmt_duration(info.get('duration'))}")
+        self.info.pack(fill="x", padx=22, pady=(14, 0), after=self.check_btn)
+        self.opts.pack(fill="x", padx=22, pady=(14, 0), after=self.info)
+        self.hist_label.pack(anchor="w", padx=22, pady=(14, 4))
+        self.hist.pack(fill="x", padx=22, pady=(0, 16))
+
+    def _on_progress(self, pct):
+        self.prog["value"] = pct
+        self.pc.config(text=f"{int(pct)}%")
+        self.st.config(text="다운로드 중")
+
+    def _on_convert(self, _):
+        self.st.config(text="파일로 변환하는 중")
+
+    def _on_done(self, label):
+        self.busy = False
+        self.prog["value"] = 100
+        self.pc.config(text="100%")
+        self.st.config(text="저장 완료", fg=OK)
+        self.dl_btn.configure(text="다시 다운로드", state="normal")
+        self.hist.insert(0, label + "   ✔ 저장됨")
+
+    def _on_error(self, msg):
+        self.busy = False
+        self.err.config(text=msg)
+        self.check_btn.configure(text="영상 정보 확인", state="normal")
+        self.dl_btn.configure(text="다운로드", state="normal")
+        self.st.config(text="실패", fg="#ff8f86")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
