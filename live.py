@@ -74,3 +74,26 @@ def keep_awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
     except Exception:  # noqa: BLE001
         pass
+
+
+def merge_parts(ffmpeg_exe, parts, path):
+    """처음부터 녹화를 중간에 멈췄을 때 남은 영상·음성 조각을 하나의 MKV로 합친다."""
+    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error"]
+    for p in parts:
+        cmd += ["-i", p]
+    if len(parts) > 1:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy", "-f", "matroska", path]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW, timeout=1800)
+    ok = r.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 1024
+    return ok, (r.stderr or "").strip().splitlines()[-1:] 
+
+
+def remove_parts(parts):
+    for p in parts:
+        for f in (p, p + ".ytdl"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
