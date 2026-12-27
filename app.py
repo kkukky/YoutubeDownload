@@ -342,6 +342,7 @@ class App:
 
     def _live_worker(self, u, folder, quality):
         live.keep_awake(True)
+        done = threading.Event()
         try:
             h = int(quality.split("p")[0])
             o = self._base_opts()
@@ -356,6 +357,9 @@ class App:
             if self.cancel.is_set():
                 self.q.put(("cancelled", None))
                 return
+            live.start_watchdog(
+                folder, lambda: os.path.getsize(path) if os.path.exists(path) else 0,
+                lambda why: self.q.put(("autostop", why)), done)
             rc, tail = live.run_recording(
                 cmd, lambda p: setattr(self, "proc", p), lambda t: self.q.put(("livestat", t))
             )
@@ -368,6 +372,7 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.q.put(("error", self._msg(e)))
         finally:
+            done.set()
             self.proc = None
             live.keep_awake(False)
 
@@ -394,6 +399,9 @@ class App:
                     self.q.put(("livestat", f"처음부터 녹화 중  {mb:.1f}MB"))
 
         title = "live"
+        done = threading.Event()
+        live.start_watchdog(folder, lambda: sum(sizes.values()),
+                            lambda why: self.q.put(("autostop", why)), done)
         try:
             h = int(quality.split("p")[0])
             o = self._base_opts()
@@ -405,7 +413,6 @@ class App:
                 "progress_hooks": [hook],
                 "retries": 10,
                 "fragment_retries": 10,
-                "concurrent_fragment_downloads": 4,
             })
             with yt_dlp.YoutubeDL(o) as ydl:
                 info = ydl.extract_info(u, download=True)
@@ -430,6 +437,7 @@ class App:
                 else:
                     self.q.put(("error", "받은 조각을 합치지 못했습니다. 저장 폴더의 .part 파일은 남겨 두었습니다."))
         finally:
+            done.set()
             live.keep_awake(False)
 
     def stop(self):
@@ -488,6 +496,11 @@ class App:
         self.prog["value"] = pct
         self.pc.config(text=f"{int(pct)}%")
         self.st.config(text="다운로드 중")
+
+    def _on_autostop(self, why):
+        if self.busy and not self.cancel.is_set():
+            self.err.config(text="자동으로 중지하고 저장합니다. " + why)
+            self.stop()
 
     def _on_livestat(self, text):
         self.st.config(text=text, fg=SUB)

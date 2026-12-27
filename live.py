@@ -1,5 +1,9 @@
+import glob
 import os
+import shutil
 import subprocess
+import threading
+import time
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -92,8 +96,36 @@ def merge_parts(ffmpeg_exe, parts, path):
 
 def remove_parts(parts):
     for p in parts:
-        for f in (p, p + ".ytdl"):
+        for f in [p, p + ".ytdl"] + glob.glob(glob.escape(p) + "-Frag*"):
             try:
                 os.remove(f)
             except OSError:
                 pass
+
+
+def start_watchdog(folder, get_size, on_trip, done, min_free=2 * 1024 ** 3,
+                   frag_limit=300, stall_sec=300, interval=5):
+    """녹화 중 이상 징후(저장 공간 부족, 조각 파일 쌓임, 5분간 용량 정체)를 감시한다."""
+    def run():
+        last, last_t = get_size(), time.time()
+        while not done.wait(interval):
+            try:
+                if shutil.disk_usage(folder).free < min_free:
+                    on_trip("저장 공간이 2GB 아래로 줄었습니다.")
+                    return
+                n = sum(1 for e in os.scandir(folder) if "-Frag" in e.name)
+                if n > frag_limit:
+                    on_trip(f"임시 조각 파일이 {n}개 넘게 쌓였습니다.")
+                    return
+                size = get_size()
+                if size != last:
+                    last, last_t = size, time.time()
+                elif time.time() - last_t > stall_sec:
+                    on_trip(f"{stall_sec // 60}분 넘게 받은 데이터가 늘지 않았습니다.")
+                    return
+            except OSError:
+                pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
