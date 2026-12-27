@@ -27,7 +27,7 @@ jobs:
           Copy-Item (Get-ChildItem ff -Recurse -Filter ffprobe.exe | Select-Object -First 1).FullName ffprobe.exe
 
       - name: Build exe
-        run: pyinstaller --noconsole --onefile --name YoutubeDownload --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." app.py
+        run: pyinstaller --noconsole --onefile --name YoutubeDownload --icon app.ico --add-data "app.ico;." --add-data "logo.png;." --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." app.py
 
       - uses: actions/upload-artifact@v4
         with:

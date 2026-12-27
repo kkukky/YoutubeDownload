@@ -18,6 +18,10 @@ OK = "#3ecf8e"
 FONT = ("Malgun Gothic", 10)
 
 BASE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+def res(name):
+    return os.path.join(BASE, name)
+
+
 FFMPEG_DIR = BASE if os.path.exists(os.path.join(BASE, "ffmpeg.exe")) else None
 
 QUALITY = {
@@ -61,6 +65,12 @@ class App:
         self.title = ""
 
         root.title("유튜브 다운로더")
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("kkukky.YoutubeDownload")
+            root.iconbitmap(res("app.ico"))
+        except Exception:  # noqa: BLE001
+            pass
         root.configure(bg=BG)
         root.geometry("560x720")
         root.minsize(520, 680)
@@ -84,8 +94,15 @@ class App:
         )
 
         pad = {"padx": 22}
-        tk.Label(root, text="유튜브 다운로더", bg=BG, fg=TEXT, font=("Malgun Gothic", 18, "bold")).pack(
-            anchor="w", pady=(20, 0), **pad
+        head = tk.Frame(root, bg=BG)
+        head.pack(fill="x", pady=(20, 0), **pad)
+        try:
+            self.logo = tk.PhotoImage(file=res("logo.png")).subsample(5, 5)
+            tk.Label(head, image=self.logo, bg=BG).pack(side="left", padx=(0, 12))
+        except tk.TclError:
+            pass
+        tk.Label(head, text="유튜브 다운로더", bg=BG, fg=TEXT, font=("Malgun Gothic", 18, "bold")).pack(
+            side="left"
         )
         tk.Label(
             root,
