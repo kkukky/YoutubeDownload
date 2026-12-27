@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -33,3 +36,11 @@ jobs:
         with:
           name: YoutubeDownload
           path: dist/YoutubeDownload.exe
+
+      - name: Release에 exe 올리기
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: YoutubeDownload 최신 프로그램
+          files: dist/YoutubeDownload.exe
+          make_latest: true
