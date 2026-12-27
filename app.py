@@ -62,6 +62,7 @@ class App:
         )
         self.quality = tk.StringVar()
         self.busy = False
+        self.cancel = threading.Event()
         self.title = ""
 
         root.title("유튜브 다운로더")
@@ -164,8 +165,11 @@ class App:
         self.btn(frow, "변경", self.pick_folder, PANEL, TEXT).pack(side="left", padx=(8, 0))
         self.btn(frow, "폴더 열기", self.open_folder, PANEL, TEXT).pack(side="left", padx=(8, 0))
 
-        self.dl_btn = self.btn(self.opts, "다운로드", self.download, ACCENT, ACCENT_INK, bold=True)
-        self.dl_btn.pack(fill="x", ipady=8, pady=(16, 0))
+        btnrow = tk.Frame(self.opts, bg=BG)
+        btnrow.pack(fill="x", pady=(16, 0))
+        self.dl_btn = self.btn(btnrow, "다운로드", self.download, ACCENT, ACCENT_INK, bold=True)
+        self.dl_btn.pack(side="left", fill="x", expand=True, ipady=8)
+        self.stop_btn = self.btn(btnrow, "멈추기", self.stop, PANEL, TEXT, bold=True)
 
         self.prog = ttk.Progressbar(self.opts, style="Red.Horizontal.TProgressbar", maximum=100)
         self.stat = tk.Frame(self.opts, bg=BG)
@@ -259,7 +263,10 @@ class App:
             self.err.config(text="저장 폴더를 만들 수 없습니다. 다른 폴더를 선택해 주세요.")
             return
         self.busy = True
+        self.cancel.clear()
         self.dl_btn.configure(text="다운로드 중...", state="disabled")
+        self.stop_btn.configure(text="멈추기", state="normal")
+        self.stop_btn.pack(side="left", padx=(8, 0), ipady=8)
         self.prog.pack(fill="x", pady=(14, 0))
         self.stat.pack(fill="x", pady=(6, 0))
         self.prog["value"] = 0
@@ -270,6 +277,8 @@ class App:
 
     def _dl_worker(self, u, folder, fmt, quality):
         def hook(d):
+            if self.cancel.is_set():
+                raise yt_dlp.utils.DownloadCancelled("멈춤")
             if d["status"] == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 if total:
@@ -296,7 +305,15 @@ class App:
             label = f"{info.get('title', '')} · {fmt.upper()} {quality.split(' ')[0]}"
             self.q.put(("done", label))
         except Exception as e:  # noqa: BLE001
-            self.q.put(("error", self._msg(e)))
+            if self.cancel.is_set():
+                self.q.put(("cancelled", None))
+            else:
+                self.q.put(("error", self._msg(e)))
+
+    def stop(self):
+        if self.busy:
+            self.cancel.set()
+            self.stop_btn.configure(text="멈추는 중...", state="disabled")
 
     @staticmethod
     def _msg(e):
@@ -333,8 +350,15 @@ class App:
     def _on_convert(self, _):
         self.st.config(text="파일로 변환하는 중")
 
+    def _on_cancelled(self, _):
+        self.busy = False
+        self.stop_btn.pack_forget()
+        self.dl_btn.configure(text="이어받기", state="normal")
+        self.st.config(text="멈춤 · 같은 설정으로 다시 누르면 이어받습니다", fg=SUB)
+
     def _on_done(self, label):
         self.busy = False
+        self.stop_btn.pack_forget()
         self.prog["value"] = 100
         self.pc.config(text="100%")
         self.st.config(text="저장 완료", fg=OK)
@@ -343,6 +367,7 @@ class App:
 
     def _on_error(self, msg):
         self.busy = False
+        self.stop_btn.pack_forget()
         self.err.config(text=msg)
         self.check_btn.configure(text="영상 정보 확인", state="normal")
         self.dl_btn.configure(text="다운로드", state="normal")
