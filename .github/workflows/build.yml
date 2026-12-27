@@ -30,17 +30,17 @@ jobs:
           Copy-Item (Get-ChildItem ff -Recurse -Filter ffprobe.exe | Select-Object -First 1).FullName ffprobe.exe
 
       - name: Build exe
-        run: pyinstaller --noconsole --onefile --name YoutubeDownload --icon app.ico --add-data "app.ico;." --add-data "logo.png;." --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." app.py
+        run: pyinstaller --noconsole --onefile --name YoutubeDownload_1.0 --icon app.ico --add-data "app.ico;." --add-data "logo.png;." --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." app.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: YoutubeDownload
-          path: dist/YoutubeDownload.exe
+          path: dist/YoutubeDownload_1.0.exe
 
       - name: Release에 exe 올리기
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: YoutubeDownload 최신 프로그램
-          files: dist/YoutubeDownload.exe
+          tag_name: v1.0
+          name: YoutubeDownload 1.0
+          files: dist/YoutubeDownload_1.0.exe
           make_latest: true

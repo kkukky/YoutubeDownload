@@ -1,3 +1,4 @@
+import datetime
 import os
 import queue
 import sys
@@ -8,7 +9,10 @@ from tkinter import filedialog, messagebox, ttk
 
 import yt_dlp
 
+import engine
 import live
+
+APP_VERSION = "1.0"
 
 BG = "#0f1420"
 PANEL = "#182032"
@@ -47,6 +51,13 @@ class QuietLogger:
         pass
 
 
+def fmt_secs(sec):
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
 def fmt_duration(sec):
     sec = int(sec or 0)
     h, rem = divmod(sec, 3600)
@@ -69,8 +80,9 @@ class App:
         self.is_live = False
         self.proc = None
         self.title = ""
+        self.resume_idx = 0
 
-        root.title("유튜브 다운로더")
+        root.title(f"유튜브 다운로더 v{APP_VERSION}")
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("kkukky.YoutubeDownload")
@@ -78,8 +90,10 @@ class App:
         except Exception:  # noqa: BLE001
             pass
         root.configure(bg=BG)
-        root.geometry("560x720")
-        root.minsize(520, 680)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w, h = 600, min(1000, sh - 90)
+        root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+10")
+        root.minsize(560, min(860, h))
 
         style = ttk.Style()
         style.theme_use("clam")
@@ -100,6 +114,16 @@ class App:
         )
 
         pad = {"padx": 22}
+        hbox = tk.Frame(root, bg=BG)
+        hbox.pack(side="bottom", fill="x", padx=22, pady=(0, 18))
+        self.hist = tk.Listbox(hbox, bg=PANEL, fg=TEXT, relief="flat", font=FONT, height=9,
+                               highlightthickness=1, highlightbackground=LINE, selectbackground=LINE)
+        hs = tk.Scrollbar(hbox, command=self.hist.yview)
+        self.hist.configure(yscrollcommand=hs.set)
+        hs.pack(side="right", fill="y")
+        self.hist.pack(side="left", fill="x", expand=True)
+        self.hist_label = tk.Label(root, text="저장 기록", bg=BG, fg=SUB, font=FONT)
+        self.hist_label.pack(side="bottom", anchor="w", padx=22, pady=(10, 4))
         head = tk.Frame(root, bg=BG)
         head.pack(fill="x", pady=(20, 0), **pad)
         try:
@@ -110,6 +134,7 @@ class App:
         tk.Label(head, text="유튜브 다운로더", bg=BG, fg=TEXT, font=("Malgun Gothic", 18, "bold")).pack(
             side="left"
         )
+        tk.Label(head, text=f"v{APP_VERSION}", bg=BG, fg=SUB, font=FONT).pack(side="left", padx=(8, 0), pady=(8, 0))
         tk.Label(
             root,
             text="주소를 붙여넣고 영상 또는 음성으로 저장하세요.",
@@ -160,6 +185,7 @@ class App:
         tk.Label(self.opts, text="화질 / 음질", bg=BG, fg=SUB, font=FONT).pack(anchor="w", pady=(12, 4))
         self.combo = ttk.Combobox(self.opts, textvariable=self.quality, state="readonly", font=FONT)
         self.combo.pack(fill="x", ipady=4)
+        self.combo.bind("<<ComboboxSelected>>", lambda e: setattr(self, "resume_idx", 0))
 
         tk.Label(self.opts, text="저장 폴더", bg=BG, fg=SUB, font=FONT).pack(anchor="w", pady=(12, 4))
         frow = tk.Frame(self.opts, bg=BG)
@@ -185,11 +211,7 @@ class App:
         self.st.pack(side="left")
         self.pc = tk.Label(self.stat, text="", bg=BG, fg=SUB, font=FONT)
         self.pc.pack(side="right")
-
-        self.hist_label = tk.Label(root, text="저장 기록", bg=BG, fg=SUB, font=FONT)
-        self.hist = tk.Listbox(root, bg=PANEL, fg=TEXT, relief="flat", font=FONT, height=5,
-                               highlightthickness=1, highlightbackground=LINE, selectbackground=LINE)
-        self.hist_label.pack_forget()
+        self.eta = tk.Label(self.opts, text="", bg=BG, fg=TEXT, font=FONT, anchor="w")
 
         self.set_fmt("mp4")
         self.root.after(100, self.poll)
@@ -210,6 +232,7 @@ class App:
                              activebackground=ACCENT if f == "mp3" else PANEL)
         self.combo["values"] = QUALITY[f]
         self.quality.set(QUALITY[f][0])
+        self.resume_idx = 0
 
     def paste(self):
         try:
@@ -240,6 +263,7 @@ class App:
         if self.busy:
             return
         self.err.config(text="")
+        self.resume_idx = 0
         self.busy = True
         self.check_btn.configure(text="확인 중...", state="disabled")
         threading.Thread(target=self._info_worker, args=(u,), daemon=True).start()
@@ -287,6 +311,8 @@ class App:
         self.stop_btn.pack(side="left", padx=(8, 0), ipady=8)
         self.prog.pack(fill="x", pady=(14, 0))
         self.stat.pack(fill="x", pady=(6, 0))
+        self.eta.pack(fill="x", pady=(4, 0))
+        self.eta.config(text="")
         self.prog["value"] = 0
         self.st.config(text="서버에서 가져오는 중", fg=SUB)
         self.pc.config(text="0%")
@@ -305,39 +331,22 @@ class App:
                          daemon=True).start()
 
     def _dl_worker(self, u, folder, fmt, quality):
-        def hook(d):
-            if self.cancel.is_set():
-                raise yt_dlp.utils.DownloadCancelled("멈춤")
-            if d["status"] == "downloading":
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                if total:
-                    self.q.put(("progress", d["downloaded_bytes"] / total * 100))
-            elif d["status"] == "finished":
-                self.q.put(("convert", None))
-
-        o = self._base_opts()
-        o["outtmpl"] = os.path.join(folder, "%(title)s.%(ext)s")
-        o["progress_hooks"] = [hook]
-        if fmt == "mp4":
-            h = int(quality.split("p")[0])
-            o["format"] = (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
-                           f"b[height<={h}]/b")
-            o["merge_output_format"] = "mp4"
-        else:
-            kbps = quality.split("kbps")[0]
-            o["format"] = "bestaudio/best"
-            o["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-                                    "preferredquality": kbps}]
+        """빠른 방법부터 시도하고, 오류가 나면 다음 방법으로 자동 전환한다."""
         try:
-            with yt_dlp.YoutubeDL(o) as ydl:
-                info = ydl.extract_info(u, download=True)
-            label = f"{info.get('title', '')} · {fmt.upper()} {quality.split(' ')[0]}"
-            self.q.put(("done", label))
+            r = engine.run_download(
+                u, folder, fmt, quality, FFMPEG_DIR, self.cancel,
+                lambda t: self.q.put(("method", t)), lambda d: self.q.put(("dlprog", d)),
+                self.resume_idx,
+            )
+            self.resume_idx = 0
+            self.q.put(("done", f"{r['title']} · {fmt.upper()} {quality.split(' ')[0]} (방법 {r['method']})"))
+        except engine.Cancelled as e:
+            idx = e.args[0] if e.args else 0
+            self.resume_idx = idx if idx >= 1 else 0
+            self.q.put(("cancelled", None))
         except Exception as e:  # noqa: BLE001
-            if self.cancel.is_set():
-                self.q.put(("cancelled", None))
-            else:
-                self.q.put(("error", self._msg(e)))
+            self.resume_idx = 0
+            self.q.put(("error", self._msg(e)))
 
     def _live_worker(self, u, folder, quality):
         live.keep_awake(True)
@@ -483,13 +492,25 @@ class App:
             self.dl_btn.configure(text="다운로드", state="normal")
         self.info.pack(fill="x", padx=22, pady=(14, 0), after=self.check_btn)
         self.opts.pack(fill="x", padx=22, pady=(14, 0), after=self.info)
-        self.hist_label.pack(anchor="w", padx=22, pady=(14, 4))
-        self.hist.pack(fill="x", padx=22, pady=(0, 16))
 
-    def _on_progress(self, pct):
-        self.prog["value"] = pct
-        self.pc.config(text=f"{int(pct)}%")
-        self.st.config(text="다운로드 중")
+    def _on_method(self, text):
+        self.st.config(text=text, fg=SUB)
+        self.eta.config(text="")
+
+    def _on_dlprog(self, d):
+        mb = 1048576
+        if d["pct"] is not None:
+            self.prog["value"] = d["pct"]
+            self.pc.config(text=f"{int(d['pct'])}%  ·  {d['done'] / mb:.0f} / {d['total'] / mb:.0f}MB")
+        else:
+            self.pc.config(text=f"{d['done'] / mb:.0f}MB")
+        spd = f"{d['speed'] / mb:.1f}MB/s" if d["speed"] else "속도 계산 중"
+        if d["remain"] is not None:
+            end = datetime.datetime.now() + datetime.timedelta(seconds=d["remain"])
+            day = "" if end.date() == datetime.date.today() else "내일 "
+            self.eta.config(text=f"남은 시간 {fmt_secs(d['remain'])}   ·   끝날 시각 {day}{end:%H:%M}   ·   {spd}")
+        else:
+            self.eta.config(text=f"남은 시간 계산 중   ·   {spd}")
 
     def _on_autostop(self, why):
         if self.busy and not self.cancel.is_set():
@@ -517,10 +538,13 @@ class App:
         self.busy = False
         self.stop_btn.pack_forget()
         self._prog_reset()
-        self.dl_btn.configure(text="지금부터 녹화" if self.is_live else "이어받기", state="normal")
+        resume = self.resume_idx > 0 and not self.is_live
+        self.dl_btn.configure(text="지금부터 녹화" if self.is_live else ("이어받기" if resume else "다시 다운로드"),
+                              state="normal")
         if self.is_live:
             self._refresh_start()
-        self.st.config(text="멈춤 · 같은 설정으로 다시 누르면 이어받습니다", fg=SUB)
+        self.eta.config(text="")
+        self.st.config(text="멈춤 · 다시 누르면 " + ("이어서 받습니다" if resume else "처음부터 다시 받습니다"), fg=SUB)
 
     def _on_done(self, label):
         self.busy = False
@@ -530,6 +554,7 @@ class App:
         if self.is_live:
             self._refresh_start()
         self.st.config(text="저장 완료", fg=OK)
+        self.eta.config(text="")
         self.dl_btn.configure(text="다시 녹화" if self.is_live else "다시 다운로드", state="normal")
         self.hist.insert(0, label + "   ✔ 저장됨")
 
@@ -542,6 +567,7 @@ class App:
             self._refresh_start()
         self.check_btn.configure(text="영상 정보 확인", state="normal")
         self.dl_btn.configure(text="지금부터 녹화" if self.is_live else "다운로드", state="normal")
+        self.eta.config(text="")
         self.st.config(text="실패", fg="#ff8f86")
 
 
