@@ -1,4 +1,3 @@
-import gc
 import os
 import queue
 import sys
@@ -377,29 +376,25 @@ class App:
             live.keep_awake(False)
 
     def _live_start_worker(self, u, folder, quality):
+        """yt-dlp의 기본 방식 그대로 받는다. 멈추면 yt-dlp가 스스로 마무리하고 영상·음성을 합친다."""
         live.keep_awake(True)
-        parts = {}
         sizes = {}
         last = [0.0]
-        exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe") if FFMPEG_DIR else "ffmpeg"
+        done = threading.Event()
 
         def hook(d):
+            if d.get("status") != "downloading":
+                return
             if self.cancel.is_set():
-                raise yt_dlp.utils.DownloadCancelled("멈춤")
+                raise KeyboardInterrupt()  # yt-dlp는 라이브에서 이 신호를 '정상 종료'로 처리한다
             fn = d.get("filename")
-            if fn:
-                ij = d.get("info_dict") or {}
-                parts[fn] = (d.get("tmpfilename") or fn + ".part",
-                             ij.get("vcodec") not in (None, "none"))
-                if d.get("downloaded_bytes") is not None:
-                    sizes[fn] = d["downloaded_bytes"]
+            if fn and d.get("downloaded_bytes") is not None:
+                sizes[fn] = d["downloaded_bytes"]
                 if time.time() - last[0] > 0.5:
                     last[0] = time.time()
                     mb = sum(sizes.values()) / 1048576
                     self.q.put(("livestat", f"처음부터 녹화 중  {mb:.1f}MB"))
 
-        title = "live"
-        done = threading.Event()
         live.start_watchdog(folder, lambda: sum(sizes.values()),
                             lambda why: self.q.put(("autostop", why)), done)
         try:
@@ -416,26 +411,23 @@ class App:
             })
             with yt_dlp.YoutubeDL(o) as ydl:
                 info = ydl.extract_info(u, download=True)
-            self.q.put(("done", f"{info.get('title', '')} · 라이브 처음부터 녹화"))
-        except Exception as e:  # noqa: BLE001
-            if not self.cancel.is_set():
-                self.q.put(("error", self._msg(e)))
-            elif not parts:
+            path = None
+            for rd in info.get("requested_downloads") or []:
+                fp = rd.get("filepath")
+                if fp and os.path.exists(fp):
+                    path = fp
+            if path:
+                note = " (중지)" if self.cancel.is_set() else ""
+                self.q.put(("done", f"{info.get('title', '')} · 라이브 처음부터 녹화{note}"))
+            elif self.cancel.is_set():
                 self.q.put(("cancelled", None))
             else:
-                gc.collect()
-                ordered = [t for t, v in sorted(parts.values(), key=lambda x: not x[1])]
-                base = os.path.splitext(os.path.basename(list(parts)[0]))[0].rsplit(".f", 1)[0]
-                path = live.unique_path(folder, base or title)
-                try:
-                    ok, err = live.merge_parts(exe, ordered, path)
-                except Exception:  # noqa: BLE001
-                    ok, err = False, []
-                if ok:
-                    live.remove_parts(ordered)
-                    self.q.put(("done", f"{base} · 라이브 처음부터 녹화 (중지)"))
-                else:
-                    self.q.put(("error", "받은 조각을 합치지 못했습니다. 저장 폴더의 .part 파일은 남겨 두었습니다."))
+                self.q.put(("error", "저장된 파일을 찾지 못했습니다. 저장 폴더를 확인해 주세요."))
+        except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+            if self.cancel.is_set():
+                self.q.put(("error", "중지했지만 파일을 마무리하지 못했습니다. 저장 폴더에 .part 파일이 남아 있습니다."))
+            else:
+                self.q.put(("error", self._msg(e)))
         finally:
             done.set()
             live.keep_awake(False)
@@ -446,6 +438,8 @@ class App:
             if self.is_live:
                 self.stop_btn.configure(text="저장하는 중...", state="disabled")
                 live.stop_recording(self.proc)
+                self.root.after(90000, lambda: self.busy and self.err.config(
+                    text="마무리가 오래 걸리고 있습니다. 영상을 합치는 중일 수 있으니 조금 더 기다려 주세요."))
                 self.root.after(20000, lambda: self.proc and self.proc.poll() is None and self.proc.terminate())
             else:
                 self.stop_btn.configure(text="멈추는 중...", state="disabled")
