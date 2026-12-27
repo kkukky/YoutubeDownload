@@ -1,0 +1,76 @@
+import os
+import subprocess
+
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def unique_path(folder, title, ext="mkv"):
+    base = os.path.join(folder, f"{title}.{ext}")
+    path, n = base, 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{title} ({n}).{ext}")
+        n += 1
+    return path
+
+
+def build_cmd(ffmpeg_exe, fmts, fallback_headers, path):
+    """fmts: yt-dlp 형식 목록(주소 포함). 인코딩 없이 그대로 복사해 MKV로 저장."""
+    cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+    for f in fmts:
+        hdr = f.get("http_headers") or fallback_headers or {}
+        ua = hdr.get("User-Agent")
+        if ua:
+            cmd += ["-user_agent", ua]
+        other = "".join(f"{k}: {v}\r\n" for k, v in hdr.items() if k.lower() != "user-agent")
+        if other:
+            cmd += ["-headers", other]
+        cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "10",
+                "-i", f["url"]]
+    if len(fmts) > 1:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy", "-f", "matroska", path]
+    return cmd
+
+
+def run_recording(cmd, set_proc, on_status):
+    """ffmpeg를 실행하고 끝날 때까지 기다린다. (반환코드, 마지막 오류 줄들)"""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=NO_WINDOW, text=True, encoding="utf-8", errors="replace",
+    )
+    set_proc(proc)
+    t, size, tail = "00:00:00", 0, []
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("out_time="):
+            t = line[9:17]
+        elif line.startswith("total_size="):
+            try:
+                size = int(line[11:])
+            except ValueError:
+                pass
+        elif line.startswith("progress="):
+            on_status(f"녹화 중  {t}  ·  {size / 1024 / 1024:.1f}MB")
+        elif "=" not in line and line:
+            tail.append(line)
+            tail = tail[-4:]
+    rc = proc.wait()
+    return rc, tail
+
+
+def stop_recording(proc):
+    """ffmpeg에 q를 보내 지금까지 받은 만큼 정상 파일로 마무리하게 한다."""
+    try:
+        if proc and proc.poll() is None:
+            proc.stdin.write("q\n")
+            proc.stdin.flush()
+    except OSError:
+        pass
+
+
+def keep_awake(on):
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+    except Exception:  # noqa: BLE001
+        pass

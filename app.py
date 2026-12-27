@@ -7,6 +7,8 @@ from tkinter import filedialog, messagebox, ttk
 
 import yt_dlp
 
+import live
+
 BG = "#0f1420"
 PANEL = "#182032"
 LINE = "#2a3550"
@@ -63,6 +65,8 @@ class App:
         self.quality = tk.StringVar()
         self.busy = False
         self.cancel = threading.Event()
+        self.is_live = False
+        self.proc = None
         self.title = ""
 
         root.title("유튜브 다운로더")
@@ -272,6 +276,16 @@ class App:
         self.prog["value"] = 0
         self.st.config(text="서버에서 가져오는 중", fg=SUB)
         self.pc.config(text="0%")
+        if self.is_live:
+            self.dl_btn.configure(text="녹화 중...")
+            self.stop_btn.configure(text="녹화 중지 및 저장")
+            self.st.config(text="라이브에 연결하는 중")
+            self.pc.config(text="")
+            self.prog.configure(mode="indeterminate")
+            self.prog.start(12)
+            threading.Thread(target=self._live_worker, args=(u, folder, self.quality.get()),
+                             daemon=True).start()
+            return
         threading.Thread(target=self._dl_worker, args=(u, folder, self.fmt.get(), self.quality.get()),
                          daemon=True).start()
 
@@ -310,15 +324,53 @@ class App:
             else:
                 self.q.put(("error", self._msg(e)))
 
+    def _live_worker(self, u, folder, quality):
+        live.keep_awake(True)
+        try:
+            h = int(quality.split("p")[0])
+            o = self._base_opts()
+            o["format"] = f"best[height<={h}]/bv*[height<={h}]+ba/best"
+            with yt_dlp.YoutubeDL(o) as ydl:
+                info = ydl.extract_info(u, download=False)
+            fmts = info.get("requested_formats") or [info]
+            title = yt_dlp.utils.sanitize_filename(info.get("title") or "live")
+            path = live.unique_path(folder, title)
+            exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe") if FFMPEG_DIR else "ffmpeg"
+            cmd = live.build_cmd(exe, fmts, info.get("http_headers"), path)
+            if self.cancel.is_set():
+                self.q.put(("cancelled", None))
+                return
+            rc, tail = live.run_recording(
+                cmd, lambda p: setattr(self, "proc", p), lambda t: self.q.put(("livestat", t))
+            )
+            has_file = os.path.exists(path) and os.path.getsize(path) > 1024
+            if has_file:
+                note = "" if (rc == 0 or self.cancel.is_set()) else " (중간에 끊겨 받은 만큼만 저장)"
+                self.q.put(("done", f"{info.get('title', '')} · 라이브 녹화{note}"))
+            else:
+                self.q.put(("error", "녹화하지 못했습니다. " + (tail[-1] if tail else "연결을 확인해 주세요.")))
+        except Exception as e:  # noqa: BLE001
+            self.q.put(("error", self._msg(e)))
+        finally:
+            self.proc = None
+            live.keep_awake(False)
+
     def stop(self):
         if self.busy:
             self.cancel.set()
-            self.stop_btn.configure(text="멈추는 중...", state="disabled")
+            if self.is_live:
+                self.stop_btn.configure(text="저장하는 중...", state="disabled")
+                live.stop_recording(self.proc)
+                self.root.after(20000, lambda: self.proc and self.proc.poll() is None and self.proc.terminate())
+            else:
+                self.stop_btn.configure(text="멈추는 중...", state="disabled")
 
     @staticmethod
     def _msg(e):
         text = str(e).replace("ERROR: ", "").strip().splitlines()
         text = text[0] if text else "알 수 없는 오류"
+        if "will begin" in text or "Premieres in" in text or "upcoming" in text.lower():
+            return "아직 시작하지 않은 방송입니다. 시작된 뒤에 다시 확인해 주세요."
         return "처리하지 못했습니다. " + text[:160]
 
     # ---------- UI updates from worker threads ----------
@@ -336,7 +388,16 @@ class App:
         self.check_btn.configure(text="영상 정보 확인", state="normal")
         self.title = info.get("title", "")
         self.vt.config(text=self.title)
-        self.vc.config(text=f"{info.get('uploader', '')} · {fmt_duration(info.get('duration'))}")
+        self.is_live = bool(info.get("is_live")) or info.get("live_status") == "is_live"
+        dur = "🔴 라이브 방송" if self.is_live else fmt_duration(info.get("duration"))
+        self.vc.config(text=f"{info.get('uploader', '')} · {dur}")
+        if self.is_live:
+            self.set_fmt("mp4")
+            self.b_mp3.configure(state="disabled")
+            self.dl_btn.configure(text="지금부터 녹화", state="normal")
+        else:
+            self.b_mp3.configure(state="normal")
+            self.dl_btn.configure(text="다운로드", state="normal")
         self.info.pack(fill="x", padx=22, pady=(14, 0), after=self.check_btn)
         self.opts.pack(fill="x", padx=22, pady=(14, 0), after=self.info)
         self.hist_label.pack(anchor="w", padx=22, pady=(14, 4))
@@ -347,30 +408,40 @@ class App:
         self.pc.config(text=f"{int(pct)}%")
         self.st.config(text="다운로드 중")
 
+    def _on_livestat(self, text):
+        self.st.config(text=text, fg=SUB)
+
+    def _prog_reset(self, value=0):
+        self.prog.stop()
+        self.prog.configure(mode="determinate")
+        self.prog["value"] = value
+
     def _on_convert(self, _):
         self.st.config(text="파일로 변환하는 중")
 
     def _on_cancelled(self, _):
         self.busy = False
         self.stop_btn.pack_forget()
-        self.dl_btn.configure(text="이어받기", state="normal")
+        self._prog_reset()
+        self.dl_btn.configure(text="지금부터 녹화" if self.is_live else "이어받기", state="normal")
         self.st.config(text="멈춤 · 같은 설정으로 다시 누르면 이어받습니다", fg=SUB)
 
     def _on_done(self, label):
         self.busy = False
         self.stop_btn.pack_forget()
-        self.prog["value"] = 100
-        self.pc.config(text="100%")
+        self._prog_reset(100)
+        self.pc.config(text="" if self.is_live else "100%")
         self.st.config(text="저장 완료", fg=OK)
-        self.dl_btn.configure(text="다시 다운로드", state="normal")
+        self.dl_btn.configure(text="다시 녹화" if self.is_live else "다시 다운로드", state="normal")
         self.hist.insert(0, label + "   ✔ 저장됨")
 
     def _on_error(self, msg):
         self.busy = False
         self.stop_btn.pack_forget()
+        self._prog_reset()
         self.err.config(text=msg)
         self.check_btn.configure(text="영상 정보 확인", state="normal")
-        self.dl_btn.configure(text="다운로드", state="normal")
+        self.dl_btn.configure(text="지금부터 녹화" if self.is_live else "다운로드", state="normal")
         self.st.config(text="실패", fg="#ff8f86")
 
 
